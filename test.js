@@ -1,0 +1,15 @@
+const T=require('./mktest.js')(__dirname);const {ctx}=T;
+const pr={small:{in:0.25,out:1.25},large:{in:3,out:15}};
+T.near('large step cost',ctx.stepCost({model:'large',inTok:2000,outTok:500},pr),0.0135,1e-9);T.near('small step cost',ctx.stepCost({model:'small',inTok:1000,outTok:200},pr),0.0005,1e-9);T.eq('unknown model has no price',ctx.stepCost({model:'x',inTok:1,outTok:1},pr),null);
+const d=ctx.parse(ctx.SAMPLE_INPUTS[0]);T.eq('rows',d.rows.length,3+30+4);T.eq('header skipped',d.rows[0].run,'r1');T.eq('no bad rows',d.bad,0);T.eq('bad row counted',ctx.parse('h\nr,1,m,x,y').bad,1);
+const s=JSON.parse(ctx.SAMPLE_INPUTS[1]);const a=ctx.analyse(d.rows,s);
+const byRun=n=>a.runs.find(x=>x.run===n);
+T.near('r1 cost',byRun('r1').cost,0.0345,1e-9);T.near('r2 cost',byRun('r2').cost,0.0005,1e-9);T.near('r3 cost',byRun('r3').cost,0.63,1e-9);T.near('r4 cost',byRun('r4').cost,0.054,1e-9);
+T.eq('most expensive first',a.runs[0].run,'r3');T.near('total',a.total,0.719,1e-9);T.near('average',a.avg,0.17975,1e-9);T.near('monthly projection',a.monthly,5392.5,1e-6);
+T.eq('loop, budget breach and retries flagged',byRun('r3').flags.map(f=>f.sev),['high','high','medium']);T.eq('retry storm flagged medium',byRun('r4').flags.map(f=>f.sev),['medium']);T.eq('healthy runs have no flags',[byRun('r1').flags.length,byRun('r2').flags.length],[0,0]);
+T.eq('r3 retries counted',byRun('r3').retries,5);T.near('spend by large model',a.byModel.large,0.7185,1e-9);
+T.eq('unknown models are reported',ctx.analyse(ctx.parse('r,1,mystery,10,10,0').rows,s).unknownModels,['mystery']);
+T.eq('default step limit is 25',ctx.flags({cost:0,steps:26,retries:0},{budgetPerRun:1}).length,1);T.eq('custom step limit',ctx.flags({cost:0,steps:26,retries:0},{budgetPerRun:1,maxSteps:30}).length,0);
+const out=ctx.run(ctx.SAMPLE_INPUTS);T.eq('four stats',out.stats.length,4);T.eq('two flagged runs',out.stats[1][1],2);T.eq('total shown',out.stats[2][1],'0.72');T.eq('monthly shown',out.stats[3][1],'5,393');T.eq('table row per run',out.table.rows.length,4);T.truthy('biggest spender share',out.items.some(i=>i.title==='Biggest spender: r3'&&i.text.indexOf('88%')===0));
+T.truthy('bad settings json',ctx.run([ctx.SAMPLE_INPUTS[0],'{x']).error.indexOf('valid JSON')>-1);T.truthy('missing prices',ctx.run([ctx.SAMPLE_INPUTS[0],'{}']).error.indexOf('budgetPerRun')>-1);T.truthy('empty log',ctx.run(['',ctx.SAMPLE_INPUTS[1]]).error.indexOf('run, step')>-1);
+T.done();

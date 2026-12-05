@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentBudget - catch runaway AI agent runs and cost</title>
+<meta name="description" content="Paste an agent run log (steps with model, tokens, tool calls, retries) and your price table. AgentBudget costs every run, flags loops, retry storms and budget breaches, and projects the monthly bill.">
+<style>
+  :root { --bg:#0e1116; --panel:#161b22; --line:#262d38; --text:#e8ecf3; --muted:#98a2b3; --acc:#4c7dff; --hi:#ff6b6b; --med:#f5a524; --low:#6ea8fe; --ok:#3ddc97; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,"Segoe UI",Helvetica,Arial,sans-serif; line-height:1.5; }
+  .wrap { max-width:1120px; margin:0 auto; padding:28px 20px 60px; }
+  h1 { font-size:28px; margin:0 0 6px; letter-spacing:-0.01em; }
+  .sub { color:var(--muted); margin:0 0 22px; max-width:780px; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:18px; align-items:start; }
+  @media (max-width:900px) { .grid { grid-template-columns:1fr; } }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:18px; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.07em; color:var(--muted); margin:0 0 10px; font-weight:500; }
+  label { display:block; font-size:12px; color:var(--muted); margin:12px 0 4px; text-transform:uppercase; letter-spacing:.06em; }
+  label:first-of-type { margin-top:0; }
+  textarea { width:100%; min-height:210px; background:#0b0e13; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:12px; font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; resize:vertical; white-space:pre; }
+  .btns { display:flex; gap:8px; margin-top:12px; flex-wrap:wrap; }
+  button { background:var(--acc); color:#fff; border:0; border-radius:8px; padding:9px 14px; font:inherit; font-size:14px; cursor:pointer; }
+  button.ghost { background:transparent; border:1px solid var(--line); color:var(--text); }
+  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:10px; margin-bottom:12px; }
+  .stat { background:#0b0e13; border:1px solid var(--line); border-radius:8px; padding:10px; }
+  .stat b { display:block; font-size:19px; font-weight:600; }
+  .stat span { color:var(--muted); font-size:12px; }
+  .item { border:1px solid var(--line); border-left:3px solid var(--line); border-radius:8px; padding:9px 12px; margin-bottom:8px; font-size:14px; }
+  .item.high { border-left-color:var(--hi); } .item.medium { border-left-color:var(--med); } .item.low { border-left-color:var(--low); } .item.ok { border-left-color:var(--ok); }
+  .item .t { font-weight:600; } .item .d { color:var(--muted); font-size:13px; margin-top:2px; white-space:pre-wrap; }
+  table { width:100%; border-collapse:collapse; font-size:13px; margin-bottom:12px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:500; font-size:12px; }
+  pre { background:#0b0e13; border:1px solid var(--line); border-radius:8px; padding:12px; font:12.5px/1.55 ui-monospace,Menlo,Consolas,monospace; overflow:auto; margin:0 0 10px; white-space:pre-wrap; max-height:340px; }
+  .err { color:#ff8a8a; font-size:13px; margin-top:8px; min-height:18px; }
+  .note { color:var(--muted); font-size:12.5px; margin:10px 0 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>AgentBudget</h1>
+  <p class="sub">Autonomous agents fail expensively: a loop that never ends, a tool that keeps retrying, a large model used for a trivial step. AgentBudget reads a step-level run log, prices each run from your per-million-token rates, and flags runs over budget, runs with too many steps (probable loops) and retry storms. It also shows where the money goes and projects the monthly cost at your run volume. Runs in your browser.</p>
+  <div class="grid">
+    <div class="panel">
+      <h2>Input</h2>
+      <div id="inputs"></div>
+      <div class="err" id="err"></div>
+      <div class="btns"><button id="b-run">Cost the runs</button><button id="b-sample" class="ghost">Load sample</button><button id="b-clear" class="ghost">Clear</button><button id="b-copy" class="ghost">Copy result</button></div>
+      <p class="note">Prices in the sample are illustrative. Put in your provider&#x27;s real rates.</p>
+    </div>
+    <div class="panel"><h2>Result</h2><div id="out"></div></div>
+  </div>
+</div>
+<script>
+// CORE START
+function parse(text) {
+  var rows = [], bad = 0;
+  String(text || '').split(/\r?\n/).forEach(function (l, i) { if (!l.trim()) return; var p = l.split(',').map(function (x) { return x.trim(); }), a = Number(p[3]), b = Number(p[4]); if (i === 0 && isNaN(a)) return; if (!p[0] || !p[2] || isNaN(a) || isNaN(b)) { bad++; return; } rows.push({ run: p[0], step: p[1], model: p[2], inTok: a, outTok: b, retries: Number(p[5]) || 0 }); });
+  return { rows: rows, bad: bad };
+}
+function stepCost(r, prices) { var pr = prices[r.model]; if (!pr) return null; return r.inTok / 1e6 * pr.in + r.outTok / 1e6 * pr.out; }
+function runs(rows, prices) {
+  var m = {}, unknown = {};
+  rows.forEach(function (r) { var c = stepCost(r, prices); if (c == null) { unknown[r.model] = true; c = 0; } var x = m[r.run] = m[r.run] || { run: r.run, steps: 0, cost: 0, retries: 0, tokens: 0, models: {} }; x.steps++; x.cost += c; x.retries += r.retries; x.tokens += r.inTok + r.outTok; x.models[r.model] = (x.models[r.model] || 0) + c; });
+  return { runs: Object.keys(m).map(function (k) { return m[k]; }), unknownModels: Object.keys(unknown) };
+}
+function flags(x, s) {
+  var f = [];
+  if (x.cost > s.budgetPerRun) f.push({ sev: 'high', msg: 'cost ' + x.cost.toFixed(3) + ' is over the budget of ' + s.budgetPerRun });
+  if (x.steps > (s.maxSteps || 25)) f.push({ sev: 'high', msg: x.steps + ' steps, which looks like a loop (limit ' + (s.maxSteps || 25) + ')' });
+  if (x.retries >= 3) f.push({ sev: 'medium', msg: x.retries + ' retries in one run' });
+  return f;
+}
+function analyse(rows, s) {
+  var r = runs(rows, s.prices), total = r.runs.reduce(function (a, x) { return a + x.cost; }, 0), avg = r.runs.length ? total / r.runs.length : 0;
+  var byModel = {}; r.runs.forEach(function (x) { Object.keys(x.models).forEach(function (k) { byModel[k] = (byModel[k] || 0) + x.models[k]; }); });
+  return { runs: r.runs.map(function (x) { return { run: x.run, steps: x.steps, cost: x.cost, retries: x.retries, flags: flags(x, s) }; }).sort(function (a, b) { return b.cost - a.cost; }), total: total, avg: avg, monthly: avg * (s.runsPerDay || 0) * 30, byModel: byModel, unknownModels: r.unknownModels };
+}
+function run(inputs) {
+  var d = parse(inputs[0]), s; try { s = JSON.parse(inputs[1]); } catch (e) { return { error: 'Settings must be valid JSON: ' + e.message }; }
+  if (!d.rows.length) return { error: 'Use: run, step, model, input_tokens, output_tokens, retries' };
+  if (!s || !s.prices || typeof s.budgetPerRun !== 'number') return { error: 'Settings need "budgetPerRun" and "prices".' };
+  var a = analyse(d.rows, s), flagged = a.runs.filter(function (x) { return x.flags.length; });
+  var top = a.runs[0], share = a.total ? Math.round(top.cost / a.total * 100) : 0;
+  return {
+    stats: [['runs', a.runs.length], ['flagged', flagged.length], ['total cost', a.total.toFixed(2)], ['projected per month', Math.round(a.monthly).toLocaleString('en-US')]],
+    table: { head: ['Run', 'Steps', 'Cost', 'Retries', 'Flags'], rows: a.runs.map(function (x) { return [x.run, x.steps, x.cost.toFixed(4), x.retries, x.flags.length ? x.flags.map(function (f) { return f.sev; }).join(', ') : '-']; }) },
+    items: flagged.map(function (x) { return { sev: x.flags.some(function (f) { return f.sev === 'high'; }) ? 'high' : 'medium', title: 'Run ' + x.run, text: x.flags.map(function (f) { return f.msg; }).join('; ') + '.' }; }).concat([{ sev: 'low', title: 'Biggest spender: ' + top.run, text: share + '% of all spend. Spend by model: ' + Object.keys(a.byModel).map(function (k) { return k + ' ' + a.byModel[k].toFixed(3); }).join(', ') + '.' }]).concat(a.unknownModels.length ? [{ sev: 'medium', title: 'No price for: ' + a.unknownModels.join(', '), text: 'Those steps were counted as free. Add them to the price table.' }] : [])
+  };
+}
+function sampleLog() {
+  var rows = ['run,step,model,input_tokens,output_tokens,retries', 'r1,1,large,2000,500,0', 'r1,2,large,3000,800,0', 'r2,1,small,1000,200,0'], i;
+  for (i = 1; i <= 30; i++) rows.push('r3,' + i + ',large,4000,600,' + (i % 6 === 0 ? 1 : 0));
+  rows.push('r4,1,large,2000,500,0', 'r4,2,large,2000,500,3', 'r4,3,large,2000,500,0', 'r4,4,large,2000,500,0');
+  return rows.join('\n');
+}
+var SAMPLE_INPUTS = [sampleLog(), JSON.stringify({ budgetPerRun: 0.25, runsPerDay: 1000, maxSteps: 25, prices: { small: { in: 0.25, out: 1.25 }, large: { in: 3, out: 15 } } }, null, 1)];
+
+// CORE END
+
+var LABELS = ["Run log (CSV: run, step, model, input_tokens, output_tokens, retries)", "Settings (JSON: budget, runs per day, prices per 1M tokens)"];
+function el(id) { return document.getElementById(id); }
+var lastText = '';
+
+function readInputs() { return LABELS.map(function (_, i) { return el('in' + i).value; }); }
+
+function render() {
+  var out = el('out'); out.innerHTML = ''; el('err').textContent = '';
+  var ins = readInputs();
+  if (!ins.some(function (s) { return s.trim(); })) { out.textContent = 'Paste input or load the sample.'; lastText = ''; return; }
+  var r;
+  try { r = run(ins); } catch (e) { el('err').textContent = 'Could not read the input: ' + e.message; return; }
+  if (r.error) { el('err').textContent = r.error; return; }
+  var parts = [];
+  if (r.stats && r.stats.length) {
+    var s = document.createElement('div'); s.className = 'stats';
+    r.stats.forEach(function (x) { var d = document.createElement('div'); d.className = 'stat'; var b = document.createElement('b'); b.textContent = x[1]; var l = document.createElement('span'); l.textContent = x[0]; d.appendChild(b); d.appendChild(l); s.appendChild(d); parts.push(x[0] + ': ' + x[1]); });
+    out.appendChild(s);
+  }
+  if (r.table) {
+    var t = document.createElement('table'), h = document.createElement('tr');
+    r.table.head.forEach(function (x) { var th = document.createElement('th'); th.textContent = x; h.appendChild(th); });
+    t.appendChild(h);
+    r.table.rows.forEach(function (row) { var tr = document.createElement('tr'); row.forEach(function (c) { var td = document.createElement('td'); td.textContent = c; tr.appendChild(td); }); t.appendChild(tr); });
+    out.appendChild(t);
+  }
+  (r.items || []).forEach(function (it) {
+    var d = document.createElement('div'); d.className = 'item ' + (it.sev || ''); var a = document.createElement('div'); a.className = 't'; a.textContent = it.title; d.appendChild(a);
+    if (it.text) { var b = document.createElement('div'); b.className = 'd'; b.textContent = it.text; d.appendChild(b); }
+    out.appendChild(d); parts.push((it.title || '') + (it.text ? ': ' + it.text : ''));
+  });
+  if (r.pre) { var p = document.createElement('pre'); p.textContent = r.pre; out.appendChild(p); parts.push(r.pre); }
+  lastText = parts.join('\n');
+}
+
+(function init() {
+  var box = el('inputs');
+  LABELS.forEach(function (l, i) {
+    var lab = document.createElement('label'); lab.setAttribute('for', 'in' + i); lab.textContent = l;
+    var ta = document.createElement('textarea'); ta.id = 'in' + i; ta.spellcheck = false; ta.value = SAMPLE_INPUTS[i] || '';
+    ta.addEventListener('input', render);
+    box.appendChild(lab); box.appendChild(ta);
+  });
+  el('b-run').addEventListener('click', render);
+  el('b-sample').addEventListener('click', function () { LABELS.forEach(function (_, i) { el('in' + i).value = SAMPLE_INPUTS[i] || ''; }); render(); });
+  el('b-clear').addEventListener('click', function () { LABELS.forEach(function (_, i) { el('in' + i).value = ''; }); render(); });
+  el('b-copy').addEventListener('click', function () { if (lastText && navigator.clipboard) navigator.clipboard.writeText(lastText); });
+  render();
+})();
+</script>
+</body>
+</html>
